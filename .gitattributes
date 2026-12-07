@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+
+# 交叉编译出来的静态二进制
+bin/* binary

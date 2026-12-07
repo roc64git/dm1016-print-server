@@ -1,0 +1,3 @@
+# build outputs are committed on purpose (people just want to flash and run)
+*.log
+*.zip
