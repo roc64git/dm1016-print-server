@@ -137,12 +137,21 @@ Invoke-CimMethod -InputObject $p -MethodName PrintTestPage   # 0 = 已提交
 盒子侧日志（每份任务一行，字节数要和电脑侧假脱机大小对得上）：
 
 ```
-[2026-11-20 13:20:06] connection from 192.168.10.17:59182
-[2026-11-20 13:20:06] job start: /dev/bus/usb/003/003 iface=1 ep_out=0x01 ep_in=0x82 (04a9:176c)
-[2026-11-20 13:20:20] job done: 785378 bytes, rc=0
+[2026-12-09 14:20:08] connection from 192.168.10.19:65041
+[2026-12-09 14:20:09] job start: /dev/bus/usb/003/002 from 192.168.10.19 iface=1 ep_out=0x01 ep_in=0x82 (04a9:176c)
+[2026-12-09 14:20:11] job done: 15271 bytes, rc=0, 1.9s
 ```
 
-`rc=0` 且字节数和 `Get-PrintJob` 里的大小一致，就说明数据完整写进打印机了。
+`rc=0` 且字节数和 `Get-PrintJob` 里的大小一致，就说明数据完整写进打印机了。末尾的耗时是 1.1.0 新增的，用来和电脑侧假脱机时长对照。
+
+只连上、没发数据的情况现在会单独记一行，**不再冒充成功作业**：
+
+```
+[2026-12-09 14:19:35] connection from 192.168.10.19:65027
+[2026-12-09 14:19:35] empty connection from 192.168.10.19 (closed without data)
+[2026-12-09 14:19:36] connection from 192.168.10.19:65028
+[2026-12-09 14:19:51] empty connection from 192.168.10.19 (no data in 15s, dropped)
+```
 
 > 注意：开机自启那一行的时间戳可能是 `1970-01-01 xx:xx:xx` —— 这个 ROM 联网对时之前系统时间是 1970，属正常现象，不代表没启动。
 
@@ -156,12 +165,32 @@ Invoke-CimMethod -InputObject $p -MethodName PrintTestPage   # 0 = 已提交
 |---|---|
 | `printd -l` 什么都没输出 | 打印机没被识别：换线、换供电、确认开机；`ls /sys/bus/usb/devices` 看有没有新设备 |
 | `CLAIMINTERFACE` 返回 `EBUSY` | 该接口被别的驱动占了（U 盘是 `usb_storage`）。拔掉 U 盘即可；本方案与 U 盘不能共用唯一那个口 |
-| 日志里 `job done: 0 bytes` | 电脑侧只建了连接没发数据（端口测试），正常 |
+| 日志里 `empty connection from x.x.x.x (closed without data)` | 电脑侧只建了连接没发数据（端口测试、或 Windows 假脱机把作业渲染成 0 字节）。**这是客户端的问题，不是服务挂了**，不会占用打印机 |
+| 日志里 `idle 60s, job aborted at N bytes` | 传了一半客户端断流（拔网线/睡眠/驱动崩），服务已主动放弃这次作业并释放打印机，下一台电脑可以立刻打印 |
 | 电脑侧报“打印机脱机 / 无法打印” | 先 `Test-NetConnection`；再看 `ps | grep printd` 是否还活着，挂了就 `sh /data/local/printd/start.sh` |
 | 打一半卡住 | 打印机缓冲区/线材问题；日志里 `rc=` 非 0 会打错误码，重新插拔 USB 后会自动重新扫设备 |
 | 重启后不自动起 | 1) `/system/etc/install-recovery.sh` 的**权限必须是 755**（644 时 init 执行失败且完全不留日志）；2) 末尾要有 `PRINTD_BOOT_HOOK` 两行；3) `/data/local/printd/start.sh` 可执行 |
 | 重启后 9100 不监听，日志末行是 `no printer-class USB device found (vid=0000 pid=0000)` | 开机时打印机比盒子晚枚举，`printd` 首次扫描落空就退出了。`device/watch.sh` 会自动每 5 秒重试，正常一会儿就自己起来；急用可 `sh /data/local/printd/start.sh` 立刻拉一把 |
 | `adb shell` 起的进程一退出就没 | 必须 `setsid ... </dev/null &`；不要用 `su -c '... &'` 起后台进程（会被连带杀掉） |
+
+## 更新日志
+
+### v1.1.0（2026-12-09，实机踩坑后的修复版）
+
+1. **0 字节连接不再冒充成功作业。** 以前客户端连上就把 socket 关掉，`recv` 返回 0，循环直接 break，日志照样写 `job done: 0 bytes` —— 看起来"打印成功但没纸"，其实打印机一个字节都没收到。现在这种情况记 `empty connection ... (closed without data)`，而且**不再提前 claim USB 接口**：先确认真收到数据，才去占用打印机。
+2. **600 秒超时拆成两段。** 连接后 15 秒内没收到第一个字节就丢弃（挡住端口探测和半开连接）；传输中 60 秒没有新数据判定作业中断，`rc=-2` 并释放打印机。旧版是单线程 + 600 秒一刀切 —— 任何一台机器连上不发数据，就能把打印服务占住 10 分钟，后面所有电脑排队，表现出来就是"突然不能打印了"。
+3. **修掉看护脚本里一个致命匹配 bug。** 这台盒子的 `ps` 只显示进程名、**不显示命令行参数**，而 `watch.sh` 用 `ps | grep "$DIR/printd -p"` 判断存活，永远匹配不到 → 每 5 秒拉起一个新的 printd，第一个占了端口，后面的全部 `bind 9100: Address in use` 秒退。日志被刷到 2.2 MB / 3.4 万行，真正的原因全被淹没。现在改成**判断端口是否在监听 + `watch.pid` 单实例保护**，`start.sh` 同样改为端口判断，日志轮转里的 `mv` 也换成 `cp` + 清空（这台盒子上同目录 `mv` 会报 `Cross-device link`）。
+
+升级就是覆盖二进制和两个脚本后重启服务：
+
+```bash
+adb push bin/printd /data/local/tmp/printd_new
+adb push device/watch.sh /data/local/tmp/watch.sh.new
+adb push device/start.sh /data/local/tmp/start.sh.new
+# 杀掉旧 printd / watch.sh 后 cp 到位、chmod 755、sh /data/local/printd/start.sh
+```
+
+实机验证记录（DM1016 + MG2400）：空连接 → `empty connection (closed without data)`；连上不发数据 → 15 秒整 `no data in 15s, dropped`；真实打印 → `job done: 15271 bytes, rc=0, 1.9s` 正常出纸；`adb reboot` 冷启动后自动起来并再次打印成功。
 
 ## 已知限制
 
@@ -169,14 +198,16 @@ Invoke-CimMethod -InputObject $p -MethodName PrintTestPage   # 0 = 已提交
 - **独占唯一 USB 口**：插打印机就不能插 U 盘。要共存得用带独立供电的 USB HUB，且 Android 4.4 对 HUB 多设备枚举不太稳，自己试。
 - **没有双向状态回传**：纸张尺寸、墨量、错误状态都在电脑侧驱动里算；盒子上看到的是“字节写完了没有”。
 - 端口是明文 raw，**只适合局域网**，别往公网映射。
+- **单线程、一次只服务一台电脑**：有人正在传数据时，第二台电脑连上会排队等第一份结束（正常打印几秒到几十秒，能接受）。真要多机并发得改成每连接一个线程，但 Android 4.4 上 USB 接口本身也只能被一个进程 claim，收益不大。
+- **看护脚本不能用 `ps` 的参数匹配**：这个 ROM 的 `ps` 只输出进程名，`ps | grep "printd -p"` 永远为空。二次开发时一律用端口或 pidfile 判断存活。
 
 ## 目录结构
 
 ```
 bin/printd            预编译 ARM 静态二进制（armv7, musl, 无动态依赖）
 bin/usbprobe          USB 调试小工具（看接口/端点/发 SCSI INQUIRY）
-device/start.sh       启动器（幂等 + 日志轮转），开机钩子调它，内部拉起 watch.sh
-device/watch.sh       看护进程：printd 退出就每 5 秒重试（解决开机枚举时序）
+device/start.sh       启动器（幂等 + 日志轮转），开机钩子调它，内部拉起 watch.sh；用端口判断是否已在跑
+device/watch.sh       看护进程：端口不在监听就每 5 秒重试（解决开机枚举时序），pid 写 watch.pid
 scripts/vm-install.ps1    推到盒子 + 挂开机自启
 scripts/windows-setup.ps1 电脑侧建端口/驱动/打印机
 scripts/uninstall.ps1     卸载（摘钩子、停服务）

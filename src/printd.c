@@ -42,6 +42,12 @@ struct usbdevfs_bulktransfer {
 #define CHUNK           (64 * 1024)
 #define DEFAULT_PORT    9100
 
+/* 超时策略：连上不发数据的客户端不许占着打印机；发一半停住的也不能无限等 */
+#define FIRST_BYTE_TIMEOUT_S 15   /* 建连后这么久还没收到第一个字节 → 当空连接丢掉 */
+#define IDLE_TIMEOUT_S       60   /* 作业进行中，两批数据之间最长间隔 */
+
+#define PRINTD_VERSION  "1.1.0"
+
 struct printer {
     char node[64];      /* /dev/bus/usb/003/002 */
     unsigned ep_out;    /* 0x01 */
@@ -207,29 +213,54 @@ static void *drain_in(void *arg) {
     return NULL;
 }
 
-static int serve_one(int cfd, struct printer *p) {
+static int serve_one(int cfd, struct printer *p, const char *peer) {
+    /* 1) 先等第一个字节再占打印机：空连接（spooler 渲染失败、连上就关）不碰 USB */
+    unsigned char *buf = malloc(CHUNK);
+    if (!buf) return -1;
+
+    struct timeval tv;
+    tv.tv_sec = FIRST_BYTE_TIMEOUT_S; tv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+    ssize_t n;
+    for (;;) {
+        n = recv(cfd, buf, CHUNK, 0);
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (n == 0) {
+        logts("empty connection from %s (closed without data)", peer);
+        free(buf);
+        return 0;
+    }
+    if (n < 0) {
+        int e = errno;
+        if (e == EAGAIN || e == EWOULDBLOCK) {
+            logts("empty connection from %s (no data in %ds, dropped)", peer, FIRST_BYTE_TIMEOUT_S);
+            free(buf);
+            return 0;
+        }
+        logts("recv error from %s: %s", peer, strerror(e));
+        free(buf);
+        return -1;
+    }
+
+    /* 2) 确实有数据，才去要打印机 */
     int fd = usb_open_claim(p, &p->iface);
     if (fd < 0) {
         logts("open/claim %s failed: %s", p->node, strerror(errno));
+        free(buf);
         return -1;
     }
-    logts("job start: %s iface=%d ep_out=0x%02x ep_in=0x%02x (%04x:%04x)",
-          p->node, p->iface, p->ep_out, p->ep_in, p->vid, p->pid);
 
-    unsigned char *buf = malloc(CHUNK);
-    if (!buf) { close(fd); return -1; }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    logts("job start: %s from %s iface=%d ep_out=0x%02x ep_in=0x%02x (%04x:%04x)",
+          p->node, peer, p->iface, p->ep_out, p->ep_in, p->vid, p->pid);
 
     long total = 0;
     int rc = 0;
     for (;;) {
-        ssize_t n = recv(cfd, buf, CHUNK, 0);
-        if (n == 0) break;                     /* 客户端收工 */
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            logts("recv error: %s", strerror(errno));
-            rc = -1;
-            break;
-        }
         int w = usb_write(fd, p, buf, (int)n);
         if (w < 0) {
             logts("usb write failed at %ld: %s", total, strerror(-w));
@@ -240,13 +271,37 @@ static int serve_one(int cfd, struct printer *p) {
         if (w != n) {
             logts("short write: %d/%zd at %ld", w, n, total);
         }
+
+        /* 后续收包用空闲超时，避免客户端卡住时把服务无限期占着 */
+        tv.tv_sec = IDLE_TIMEOUT_S; tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+        for (;;) {
+            n = recv(cfd, buf, CHUNK, 0);
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;                              /* 客户端收工 */
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                logts("idle %ds, job aborted at %ld bytes", IDLE_TIMEOUT_S, total);
+                rc = -2;
+            } else {
+                logts("recv error from %s: %s", peer, strerror(errno));
+                rc = -1;
+            }
+            break;
+        }
     }
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
 
     free(buf);
     unsigned int iface = p->iface;
     ioctl(fd, USBDEVFS_RELEASEINTERFACE, &iface);
     close(fd);
-    logts("job done: %ld bytes, rc=%d", total, rc);
+    logts("job done: %ld bytes, rc=%d, %.1fs", total, rc, secs);
     return rc;
 }
 
@@ -274,6 +329,8 @@ int main(int argc, char **argv) {
 
     struct printer p;
     memset(&p, 0, sizeof p);
+    logts("printd %s starting (first-byte timeout %ds, idle timeout %ds)",
+          PRINTD_VERSION, FIRST_BYTE_TIMEOUT_S, IDLE_TIMEOUT_S);
     if (find_printer(vid, pid, &p) != 0) {
         logts("no printer-class USB device found (vid=%04x pid=%04x)", vid, pid);
         return 2;
@@ -309,12 +366,10 @@ int main(int argc, char **argv) {
         inet_ntop(AF_INET, &ca.sin_addr, ip, sizeof ip);
         logts("connection from %s:%d", ip, ntohs(ca.sin_port));
 
-        struct timeval tv = { 600, 0 };
-        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         int nd = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd);
 
-        serve_one(cfd, &p);
+        serve_one(cfd, &p, ip);
         close(cfd);
         /* 打完一份可能重新枚举，重新找一遍 */
         memset(&p, 0, sizeof p);
